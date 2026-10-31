@@ -1,0 +1,18 @@
+# Multi-stage Dockerfile para go-niceclip-curator
+FROM golang:1.22-alpine AS builder
+
+WORKDIR /workspace
+COPY go-niceclip-pkg ./go-niceclip-pkg
+COPY go-niceclip-curator ./go-niceclip-curator
+
+WORKDIR /workspace/go-niceclip-curator
+RUN go test ./... -v
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/go-niceclip-curator ./cmd/curator
+
+FROM alpine:3.19
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY --from=builder /out/go-niceclip-curator /app/go-niceclip-curator
+
+EXPOSE 8002
+ENTRYPOINT ["/app/go-niceclip-curator"]
