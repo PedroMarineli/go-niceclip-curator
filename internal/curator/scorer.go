@@ -1,6 +1,6 @@
-// Package curator implementa o motor ViralScorer v4.0 (Âncoras de Clímax,
-// Janelamento Assimétrico, Natural Boundary Snapping em pausas/pontuação e NMS por IoU)
-// e o cliente concorrente de LLMs (Ollama, Gemini, Groq e OpenAI).
+// Package curator implementa o motor ViralScorer v4.1 (Janelamento Dinâmico Multi-Escala,
+// Pesos Adaptativos por Estilo de Conteúdo, Trim de Silêncio nas Bordas, Natural Boundary Snapping
+// e Direção de Corte assistida por LLM).
 package curator
 
 import (
@@ -15,24 +15,71 @@ import (
 )
 
 var (
-	viralKeywordsRegex = regexp.MustCompile(`(?i)\b(clutch|mentira|imposs[ií]vel|caraca|meu deus|n[aã]o acredito|clipa|isolado|ace|penta|quadra|capa|headshot|insano| absurdo|morri|corre|socorro|ganhamos|gg)\b`)
-	hookKeywordsRegex  = regexp.MustCompile(`(?i)\b(olha isso|presta aten[cç][aã]o|como assim|voc[eê] viu|espera|mano do c[eé]u|gente)\b`)
+	actionKeywordsRegex  = regexp.MustCompile(`(?i)\b(clutch|ace|penta|quadra|triple|capa|headshot|isolado|ganhamos|gg|amassei|joguei muito|1v5|1v4|1v3|clipa|clipa isso|matou|matei|bala|nice|boa)\b`)
+	emotionKeywordsRegex = regexp.MustCompile(`(?i)\b(mentira|imposs[ií]vel|caraca|meu deus|n[aã]o acredito|insano|absurdo|morri|corre|socorro|pelo amor de deus|que isso|nossa senhora|bizarro|surreal)\b`)
+	humorKeywordsRegex   = regexp.MustCompile(`(?i)\b(kkkk+|haha+|chorei|engra[cç]ado|piada|rindo|intank[aá]vel|tankei|perdi tudo|quebrei|vergonha|mico|zoeira|trollou)\b`)
+	storyKeywordsRegex   = regexp.MustCompile(`(?i)\b(segredo|verdade|nunca contei|hist[oó]ria|pol[eê]mica|treta|cancelado|confesso|aconteceu|explicar|opini[aã]o|sincero|fofoca|revelar)\b`)
+	hookKeywordsRegex    = regexp.MustCompile(`(?i)\b(olha isso|presta aten[cç][aã]o|como assim|voc[eê] viu|espera|mano do c[eé]u|gente|escuta s[oó]|sabe o que|vou falar a real|para tudo)\b`)
 )
 
 type CandidateWindow struct {
-	StartSec   float64
-	EndSec     float64
-	ClimaxSec  float64
-	ViralScore float64
-	Tier       string
-	Category   string
-	Reasoning  string
-	Words      []models.CaptionWord
-	RawText    string
+	StartSec    float64
+	EndSec      float64
+	ClimaxSec   float64
+	ViralScore  float64
+	Tier        string
+	Category    string
+	Reasoning   string
+	Words       []models.CaptionWord
+	RawText     string
+	Explanation models.ViralExplanation
 }
 
-// ScoreAndExtractCandidates executa o algoritmo multimodal ViralScorer sobre a transcrição,
-// mapa acústico RMS e mapa de movimento visual armazenados no PostgreSQL.
+type modeWeights struct {
+	peakRMS  float64
+	avgRMS   float64
+	motion   float64
+	speech   float64
+	action   float64
+	emotion  float64
+	humor    float64
+	story    float64
+	hook     float64
+	leadIn   float64
+}
+
+func resolveModeWeights(contentMode string) modeWeights {
+	switch strings.ToLower(strings.TrimSpace(contentMode)) {
+	case "just_chatting", "react", "irl":
+		return modeWeights{
+			peakRMS: 16.0, avgRMS: 10.0, motion: 10.0, speech: 16.0,
+			action: 3.5, emotion: 6.0, humor: 7.0, story: 6.5, hook: 7.5,
+			leadIn: 0.60,
+		}
+	case "podcast", "debate", "story":
+		return modeWeights{
+			peakRMS: 10.0, avgRMS: 9.0, motion: 5.0, speech: 22.0,
+			action: 2.0, emotion: 5.0, humor: 5.5, story: 8.5, hook: 8.5,
+			leadIn: 0.55,
+		}
+	case "fast_shorts", "highlights":
+		return modeWeights{
+			peakRMS: 30.0, avgRMS: 14.0, motion: 14.0, speech: 11.0,
+			action: 6.5, emotion: 6.5, humor: 5.0, story: 3.0, hook: 6.0,
+			leadIn: 0.68,
+		}
+	default: // "gaming_action"
+		return modeWeights{
+			peakRMS: 25.0, avgRMS: 12.0, motion: 13.0, speech: 12.0,
+			action: 6.0, emotion: 5.5, humor: 4.5, story: 4.0, hook: 6.5,
+			leadIn: 0.65,
+		}
+	}
+}
+
+// ScoreAndExtractCandidates executa o algoritmo multimodal ViralScorer v4.1 com janelamento
+// dinâmico multi-escala (curto, médio e longo), pesos adaptativos por estilo de live e
+// remoção automática de silêncio nas pontas.
 func ScoreAndExtractCandidates(
 	tp *models.TranscriptPayload,
 	energy *models.AudioEnergyMap,
@@ -44,6 +91,7 @@ func ScoreAndExtractCandidates(
 	maxDur := cfg.MaxClipDuration
 	maxClips := cfg.MaxClips
 	stepSec := cfg.StepS
+	contentMode := cfg.ContentMode
 	if stepSec <= 0 {
 		stepSec = 3.0
 	}
@@ -57,9 +105,12 @@ func ScoreAndExtractCandidates(
 		if req.MaxClips > 0 {
 			maxClips = req.MaxClips
 		}
+		if req.Mode != "" && req.Mode != "clips" {
+			contentMode = req.Mode
+		}
 	}
 	if minDur <= 0 {
-		minDur = 20.0
+		minDur = 18.0
 	}
 	if maxDur < minDur {
 		maxDur = minDur + 30.0
@@ -69,97 +120,181 @@ func ScoreAndExtractCandidates(
 	}
 
 	words := flattenWords(tp)
-	totalDur := 60.0
+	totalDur := 0.0
 	if tp != nil && tp.Duration > 0 {
 		totalDur = tp.Duration
-	} else if len(words) > 0 {
-		totalDur = words[len(words)-1].End + 1.0
+	}
+	if len(words) > 0 && words[len(words)-1].End > totalDur {
+		totalDur = words[len(words)-1].End + 0.5
+	}
+	if totalDur <= 0 {
+		totalDur = 30.0
+	}
+	if totalDur < minDur*0.8 {
+		return nil
 	}
 
-	// Se o vídeo inteiro já for curto (ex: <= maxDur), gera ao menos 1 corte completo
 	if totalDur <= maxDur && totalDur >= 3.0 {
 		relWords := sliceRelativeWords(words, 0, totalDur)
 		txt := joinWordsText(relWords)
+		peakRMS := maxRMSInRange(energy, 0, totalDur)
+		motionScore := averageMotionInRange(motion, 0, totalDur)
+		acousticPercent := math.Round(math.Min(100.0, math.Max(0.0, peakRMS*100.0))*10) / 10
+		motionPercent := 50.0
+		if motion != nil && len(motion.Points) > 0 {
+			motionPercent = math.Round(math.Min(100.0, math.Max(0.0, motionScore*100.0))*10) / 10
+		}
+		triggers := ExtractSpeechTriggers(txt)
+		climax := totalDur * 0.6
+		summary := GenerateExplanationSummary(climax, acousticPercent, motionPercent, triggers)
+
 		return []CandidateWindow{
 			{
 				StartSec:   0,
 				EndSec:     math.Round(totalDur*100) / 100,
-				ClimaxSec:  totalDur * 0.6,
+				ClimaxSec:  climax,
 				ViralScore: 94.0,
 				Tier:       "S",
 				Category:   "highlight_full",
-				Reasoning:  "Clipe completo de alta densidade acústica e retenção.",
+				Reasoning:  summary,
 				Words:      relWords,
 				RawText:    txt,
+				Explanation: models.ViralExplanation{
+					AcousticEnergyPercent: acousticPercent,
+					VisualMotionPercent:   motionPercent,
+					SpeechTriggers:        triggers,
+					ExplanationSummary:    summary,
+				},
 			},
 		}
 	}
 
-	targetDur := math.Min(maxDur, math.Max(minDur, 32.0))
-	var rawCandidates []CandidateWindow
+	w := resolveModeWeights(contentMode)
 
-	for anchor := minDur * 0.6; anchor <= totalDur-4.0; anchor += stepSec {
-		// Janelamento assimétrico: 65% construção (lead-in) + 35% reação pós-clímax (lead-out)
-		rawStart := math.Max(0, anchor-(targetDur*0.65))
-		rawEnd := math.Min(totalDur, rawStart+targetDur)
-		if rawEnd-rawStart < minDur {
-			rawStart = math.Max(0, rawEnd-minDur)
-		}
-
-		// Natural Boundary Snapping em pausas naturais (>= 0.35s) ou pontuação final (.?!)
-		snappedStart, snappedEnd := snapBoundaries(words, rawStart, rawEnd, minDur, maxDur, totalDur)
-
-		rmsScore := averageRMSInRange(energy, snappedStart, snappedEnd)
-		peakRMS := maxRMSInRange(energy, anchor-3.0, anchor+3.0)
-		motionScore := averageMotionInRange(motion, snappedStart, snappedEnd)
-
-		windowWords := sliceWordsInRange(words, snappedStart, snappedEnd)
-		rawText := joinWordsText(windowWords)
-		wps := float64(len(windowWords)) / math.Max(1.0, snappedEnd-snappedStart)
-
-		kwMatches := len(viralKeywordsRegex.FindAllString(rawText, -1))
-		hookMatches := len(hookKeywordsRegex.FindAllString(rawText, -1))
-
-		// Fórmula multimodal normalizada (0..100)
-		score := 42.0
-		score += peakRMS * 26.0
-		score += rmsScore * 12.0
-		score += motionScore * 10.0
-		score += math.Min(12.0, wps*3.2)
-		score += math.Min(16.0, float64(kwMatches)*5.5)
-		if cfg.HookBonusEnabled && hookMatches > 0 {
-			score += 6.0
-		}
-		score = math.Min(99.5, math.Round(score*10)/10)
-
-		tier := "B"
-		if score >= cfg.TierSThreshold {
-			tier = "S"
-		} else if score >= cfg.TierAThreshold {
-			tier = "A"
-		}
-
-		cat := "gaming_action"
-		reason := fmt.Sprintf("Pico acústico RMS (%.0f%%) + ritmo %.1f palavras/s.", peakRMS*100, wps)
-		if kwMatches > 0 {
-			cat = "clutch_moment"
-			reason = fmt.Sprintf("Gatilhos emocionais detectados (%d) + pico acústico RMS (%.0f%%).", kwMatches, peakRMS*100)
-		}
-
-		rawCandidates = append(rawCandidates, CandidateWindow{
-			StartSec:   math.Round(snappedStart*100) / 100,
-			EndSec:     math.Round(snappedEnd*100) / 100,
-			ClimaxSec:  math.Round((anchor-snappedStart)*100) / 100,
-			ViralScore: score,
-			Tier:       tier,
-			Category:   cat,
-			Reasoning:  reason,
-			Words:      sliceRelativeWords(words, snappedStart, snappedEnd),
-			RawText:    rawText,
-		})
+	// Escalas dinâmicas (Curta, Média e Longa) dentro de [minDur, maxDur]
+	span := math.Max(4.0, maxDur-minDur)
+	scales := []float64{
+		math.Round((minDur+span*0.15)*10) / 10,
+		math.Round((minDur+span*0.50)*10) / 10,
+		math.Round((minDur+span*0.88)*10) / 10,
 	}
 
-	// Ordena por maior ViralScore e aplica Non-Maximum Suppression (NMS por IoU temporal)
+	var rawCandidates []CandidateWindow
+
+	for anchor := minDur * 0.55; anchor <= totalDur-3.5; anchor += stepSec {
+		var bestForAnchor *CandidateWindow
+
+		for _, targetDur := range scales {
+			rawStart := math.Max(0, anchor-(targetDur*w.leadIn))
+			rawEnd := math.Min(totalDur, rawStart+targetDur)
+			if rawEnd-rawStart < minDur {
+				rawStart = math.Max(0, rawEnd-minDur)
+			}
+
+			snappedStart, snappedEnd := snapBoundaries(words, rawStart, rawEnd, minDur, maxDur, totalDur)
+			windowWords := sliceWordsInRange(words, snappedStart, snappedEnd)
+
+			// Remove silêncio morto nas extremidades se a fala começar muito depois ou terminar muito antes
+			if len(windowWords) >= 3 {
+				firstW := windowWords[0].Start
+				lastW := windowWords[len(windowWords)-1].End
+				if firstW-snappedStart > 2.8 && (snappedEnd-(firstW-0.6)) >= minDur {
+					snappedStart = math.Max(0, firstW-0.6)
+				}
+				if snappedEnd-lastW > 2.8 && ((lastW+0.9)-snappedStart) >= minDur {
+					snappedEnd = math.Min(totalDur, lastW+0.9)
+				}
+			}
+
+			clipDur := math.Max(1.0, snappedEnd-snappedStart)
+			rmsScore := averageRMSInRange(energy, snappedStart, snappedEnd)
+			peakRMS := maxRMSInRange(energy, anchor-3.0, anchor+3.0)
+			motionScore := averageMotionInRange(motion, snappedStart, snappedEnd)
+
+			rawText := joinWordsText(windowWords)
+			wps := float64(len(windowWords)) / clipDur
+
+			actCount := len(actionKeywordsRegex.FindAllString(rawText, -1))
+			emoCount := len(emotionKeywordsRegex.FindAllString(rawText, -1))
+			humCount := len(humorKeywordsRegex.FindAllString(rawText, -1))
+			stoCount := len(storyKeywordsRegex.FindAllString(rawText, -1))
+			hookCount := len(hookKeywordsRegex.FindAllString(rawText, -1))
+
+			score := 40.0
+			score += peakRMS * w.peakRMS
+			score += rmsScore * w.avgRMS
+			score += motionScore * w.motion
+			score += math.Min(w.speech, wps*3.6)
+
+			kwBonus := float64(actCount)*w.action +
+				float64(emoCount)*w.emotion +
+				float64(humCount)*w.humor +
+				float64(stoCount)*w.story
+			score += math.Min(20.0, kwBonus)
+
+			if cfg.HookBonusEnabled && hookCount > 0 {
+				score += w.hook
+			}
+
+			// Penaliza janelas com "barriga" de silêncio (fala esparsa para janelas longas)
+			if len(windowWords) > 0 {
+				spokenSpan := windowWords[len(windowWords)-1].End - windowWords[0].Start
+				coverage := spokenSpan / clipDur
+				if coverage < 0.45 && peakRMS < 0.75 {
+					score -= (0.45 - coverage) * 14.0
+				}
+			}
+
+			score = math.Min(99.5, math.Max(15.0, math.Round(score*10)/10))
+
+			tier := "B"
+			if score >= cfg.TierSThreshold {
+				tier = "S"
+			} else if score >= cfg.TierAThreshold {
+				tier = "A"
+			}
+
+			cat, reason := describeCandidateReason(peakRMS, motionScore, wps, actCount, emoCount, humCount, stoCount)
+
+			acousticPercent := math.Round(math.Min(100.0, math.Max(0.0, peakRMS*100.0))*10) / 10
+			motionPercent := 50.0
+			if motion != nil && len(motion.Points) > 0 {
+				motionPercent = math.Round(math.Min(100.0, math.Max(0.0, motionScore*100.0))*10) / 10
+			}
+			triggers := ExtractSpeechTriggers(rawText)
+			summary := GenerateExplanationSummary(anchor, acousticPercent, motionPercent, triggers)
+			if reason == "" {
+				reason = summary
+			}
+
+			cand := CandidateWindow{
+				StartSec:   math.Round(snappedStart*100) / 100,
+				EndSec:     math.Round(snappedEnd*100) / 100,
+				ClimaxSec:  math.Round(math.Max(1.0, anchor-snappedStart)*100) / 100,
+				ViralScore: score,
+				Tier:       tier,
+				Category:   cat,
+				Reasoning:  reason,
+				Words:      sliceRelativeWords(words, snappedStart, snappedEnd),
+				RawText:    rawText,
+				Explanation: models.ViralExplanation{
+					AcousticEnergyPercent: acousticPercent,
+					VisualMotionPercent:   motionPercent,
+					SpeechTriggers:        triggers,
+					ExplanationSummary:    summary,
+				},
+			}
+
+			if bestForAnchor == nil || cand.ViralScore > bestForAnchor.ViralScore {
+				bestForAnchor = &cand
+			}
+		}
+
+		if bestForAnchor != nil {
+			rawCandidates = append(rawCandidates, *bestForAnchor)
+		}
+	}
+
 	sort.Slice(rawCandidates, func(i, j int) bool {
 		return rawCandidates[i].ViralScore > rawCandidates[j].ViralScore
 	})
@@ -168,9 +303,19 @@ func ScoreAndExtractCandidates(
 	if maxOverlap <= 0 {
 		maxOverlap = 0.15
 	}
+
+	// Extrai até 2x maxClips pré-candidatos para que a LLM possa julgar, descartar falsos positivos e reordenar
+	poolTarget := maxClips * 2
+	if poolTarget > 16 {
+		poolTarget = 16
+	}
+	if poolTarget < maxClips {
+		poolTarget = maxClips
+	}
+
 	var selected []CandidateWindow
 	for _, cand := range rawCandidates {
-		if len(selected) >= maxClips {
+		if len(selected) >= poolTarget {
 			break
 		}
 		overlaps := false
@@ -185,11 +330,72 @@ func ScoreAndExtractCandidates(
 		}
 	}
 
-	// Ordena cronologicamente ou mantém ranking por score
-	sort.Slice(selected, func(i, j int) bool {
-		return selected[i].ViralScore > selected[j].ViralScore
-	})
 	return selected
+}
+
+func ExtractSpeechTriggers(rawText string) []string {
+	seen := make(map[string]bool)
+	triggers := make([]string, 0)
+
+	addMatches := func(re *regexp.Regexp) {
+		matches := re.FindAllString(rawText, -1)
+		for _, m := range matches {
+			norm := strings.ToLower(strings.TrimSpace(m))
+			if norm != "" && !seen[norm] {
+				seen[norm] = true
+				triggers = append(triggers, norm)
+			}
+		}
+	}
+
+	addMatches(actionKeywordsRegex)
+	addMatches(emotionKeywordsRegex)
+	addMatches(humorKeywordsRegex)
+	addMatches(storyKeywordsRegex)
+	addMatches(hookKeywordsRegex)
+
+	return triggers
+}
+
+func GenerateExplanationSummary(anchor float64, acousticPercent, motionPercent float64, triggers []string) string {
+	anchorMin := int(anchor) / 60
+	anchorSec := int(anchor) % 60
+
+	if len(triggers) > 0 {
+		sampleTriggers := triggers
+		if len(sampleTriggers) > 3 {
+			sampleTriggers = sampleTriggers[:3]
+		}
+		triggerStr := strings.Join(sampleTriggers, ", ")
+		if acousticPercent >= 75.0 && motionPercent >= 60.0 {
+			return fmt.Sprintf("Momento de alta tensão aos %02d:%02d: pico acústico (%.0f%%) combinado com intensa movimentação (%.0f%%) e gatilhos (%s).", anchorMin, anchorSec, acousticPercent, motionPercent, triggerStr)
+		}
+		return fmt.Sprintf("Jogada decisiva aos %02d:%02d com gatilhos de destaque (%s) e pico acústico de %.0f%%.", anchorMin, anchorSec, triggerStr, acousticPercent)
+	}
+
+	if acousticPercent >= 80.0 && motionPercent >= 65.0 {
+		return fmt.Sprintf("Momento de alta tensão aos %02d:%02d: pico acústico (%.0f%%) combinado com intensa movimentação de gameplay (%.0f%%).", anchorMin, anchorSec, acousticPercent, motionPercent)
+	}
+	if acousticPercent >= 80.0 {
+		return fmt.Sprintf("Pico acústico expressivo (%.0f%%) aos %02d:%02d indicando reação vocal intensa.", acousticPercent, anchorMin, anchorSec)
+	}
+	return fmt.Sprintf("Destaque aos %02d:%02d com pico acústico de %.0f%% e movimentação visual de %.0f%%.", anchorMin, anchorSec, acousticPercent, motionPercent)
+}
+
+func describeCandidateReason(peakRMS, motion, wps float64, act, emo, hum, sto int) (string, string) {
+	if hum > 0 && emo > 0 {
+		return "humor_reaction", fmt.Sprintf("Reação de humor/surpresa (%d gatilhos) + pico vocal %.0f%%.", hum+emo, peakRMS*100)
+	}
+	if sto > 0 && wps >= 2.2 {
+		return "story_highlight", fmt.Sprintf("Narrativa/história densa (%.1f pal/s) + %d gatilhos de retenção.", wps, sto)
+	}
+	if act > 0 {
+		return "clutch_moment", fmt.Sprintf("Jogada/ação detectada (%d gatilhos) + pico acústico %.0f%% + movimento %.0f%%.", act+emo, peakRMS*100, motion*100)
+	}
+	if emo > 0 {
+		return "hype_reaction", fmt.Sprintf("Pico emocional (%d gatilhos) + energia vocal %.0f%%.", emo, peakRMS*100)
+	}
+	return "gaming_action", fmt.Sprintf("Pico acústico RMS (%.0f%%) + movimento visual (%.0f%%) + %.1f pal/s.", peakRMS*100, motion*100, wps)
 }
 
 func BuildClipDataFromCandidate(jobID, liveTitle, rawVideoURL string, idx int, cand CandidateWindow, meta models.ClipMetadata, facecam *models.FacecamBox) models.ClipData {
@@ -200,7 +406,6 @@ func BuildClipDataFromCandidate(jobID, liveTitle, rawVideoURL string, idx int, c
 	clipID := fmt.Sprintf("clip_%s_%03d", prefix, idx+1)
 	dur := math.Round((cand.EndSec-cand.StartSec)*100) / 100
 
-	// Injeta efeito visual automático no clímax para cortes Tier S
 	var effects []models.VisualEffectItem
 	if cand.Tier == "S" && cand.ClimaxSec > 1.0 && cand.ClimaxSec < dur-1.0 {
 		effects = append(effects, models.VisualEffectItem{
@@ -214,22 +419,54 @@ func BuildClipDataFromCandidate(jobID, liveTitle, rawVideoURL string, idx int, c
 		effects = []models.VisualEffectItem{}
 	}
 
-	return models.ClipData{
-		ClipID:      clipID,
-		JobID:       jobID,
-		LiveTitle:   liveTitle,
-		CreatedAt:   float64(time.Now().Unix()),
-		Tier:        cand.Tier,
-		ViralScore:  cand.ViralScore,
-		StartSec:    cand.StartSec,
-		EndSec:      cand.EndSec,
-		DurationSec: dur,
-		RawVideoURL: rawVideoURL,
-		Metadata:    meta,
-		Tracking:    models.TrackingData{Facecam: facecam},
-		Captions:    cand.Words,
-		Effects:     effects,
+	hasFc := facecam != nil && facecam.Width > 0 && facecam.Height > 0
+	layout := "standard"
+	if hasFc {
+		layout = "split_gameplay_facecam"
 	}
+
+	exp := cand.Explanation
+	if exp.SpeechTriggers == nil {
+		exp.SpeechTriggers = []string{}
+	}
+	if exp.ExplanationSummary == "" {
+		exp.ExplanationSummary = meta.Description
+	}
+
+	return models.ClipData{
+		ClipID:         clipID,
+		JobID:          jobID,
+		LiveTitle:      liveTitle,
+		CreatedAt:      float64(time.Now().Unix()),
+		Tier:           cand.Tier,
+		ViralScore:     cand.ViralScore,
+		StartSec:       cand.StartSec,
+		EndSec:         cand.EndSec,
+		DurationSec:    dur,
+		RawVideoURL:    rawVideoURL,
+		Metadata:       meta,
+		Explanation:    exp,
+		Tracking: models.TrackingData{
+			HasFacecam: hasFc,
+			LayoutType: layout,
+			Facecam:    facecam,
+			FacecamBox: facecam,
+		},
+		Captions: cand.Words,
+		Effects:  effects,
+	}
+}
+
+func FlattenTranscriptWords(tp *models.TranscriptPayload) []models.CaptionWord {
+	return flattenWords(tp)
+}
+
+func SliceRelativeWords(words []models.CaptionWord, start, end float64) []models.CaptionWord {
+	return sliceRelativeWords(words, start, end)
+}
+
+func JoinWordsText(words []models.CaptionWord) string {
+	return joinWordsText(words)
 }
 
 func flattenWords(tp *models.TranscriptPayload) []models.CaptionWord {
@@ -322,11 +559,7 @@ func sliceRelativeWords(words []models.CaptionWord, start, end float64) []models
 		}
 	}
 	if len(res) == 0 {
-		res = []models.CaptionWord{
-			{Text: "MOMENTO", Start: 0.2, End: 0.9, Speaker: "SPEAKER_00"},
-			{Text: "VIRAL", Start: 0.9, End: 1.7, Speaker: "SPEAKER_00"},
-			{Text: "DETECTADO!", Start: 1.7, End: 2.6, Speaker: "SPEAKER_00"},
-		}
+		return []models.CaptionWord{}
 	}
 	return res
 }

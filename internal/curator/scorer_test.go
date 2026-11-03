@@ -37,4 +37,80 @@ func TestScoreAndExtractCandidates(t *testing.T) {
 	if cands[0].Tier != "S" {
 		t.Fatalf("esperava candidato topo Tier S, obtido %s (score=%.1f)", cands[0].Tier, cands[0].ViralScore)
 	}
+
+	// Verifica geração correta de ViralExplanation
+	exp := cands[0].Explanation
+	if exp.AcousticEnergyPercent <= 0 {
+		t.Errorf("AcousticEnergyPercent deve ser maior que 0, obtido %.1f", exp.AcousticEnergyPercent)
+	}
+	if exp.VisualMotionPercent != 50.0 {
+		t.Errorf("VisualMotionPercent deve ser 50.0%% por padrão quando motion map for nil, obtido %.1f", exp.VisualMotionPercent)
+	}
+	if exp.SpeechTriggers == nil {
+		t.Fatalf("SpeechTriggers não pode ser nil")
+	}
+	if len(exp.SpeechTriggers) == 0 {
+		t.Errorf("Esperava ao menos 1 SpeechTrigger detectado (clutch/impossível/meu deus)")
+	}
+	if exp.ExplanationSummary == "" {
+		t.Errorf("ExplanationSummary não pode ser vazio")
+	}
+
+	// Verifica BuildClipDataFromCandidate
+	meta := models.ClipMetadata{
+		Title:       "Destaque 01",
+		Description: exp.ExplanationSummary,
+		Hashtags:    []string{"#shorts"},
+	}
+	clip := BuildClipDataFromCandidate("job_test_123", "Live Gameplay", "http://localhost:8000/media/test.mp4", 0, cands[0], meta, nil)
+	if clip.Explanation.AcousticEnergyPercent != exp.AcousticEnergyPercent {
+		t.Errorf("ClipData.Explanation deve coincidir com CandidateWindow.Explanation")
+	}
+	if clip.Explanation.SpeechTriggers == nil {
+		t.Errorf("ClipData.Explanation.SpeechTriggers não pode ser nil")
+	}
 }
+
+func TestFallbackMetadataFactualTitles(t *testing.T) {
+	cand := CandidateWindow{
+		StartSec:   15.0,
+		EndSec:     45.0,
+		ViralScore: 92.5,
+		Tier:       "S",
+		Category:   "gaming_action",
+		Explanation: models.ViralExplanation{
+			AcousticEnergyPercent: 88.0,
+			VisualMotionPercent:   65.0,
+			SpeechTriggers:        []string{"clutch"},
+			ExplanationSummary:    "Momento de alta tensão aos 00:25: pico acústico (88%) e movimentação (65%).",
+		},
+	}
+
+	meta := fallbackMetadata(0, cand, nil)
+	expectedTitle := "Destaque 01 • [00:15 - 00:45]"
+	if meta.Title != expectedTitle {
+		t.Errorf("Esperado título factual '%s', obtido '%s'", expectedTitle, meta.Title)
+	}
+	if meta.Description == "" || meta.Description == "MOMENTO INSANO NA LIVE" {
+		t.Errorf("Descrição clickbait indesejada: %s", meta.Description)
+	}
+}
+
+func TestExtractSpeechTriggers(t *testing.T) {
+	text := "Olha esse clutch inacreditável, matei e dei headshot no cara! Que clutch insano!"
+	triggers := ExtractSpeechTriggers(text)
+	if triggers == nil {
+		t.Fatalf("ExtractSpeechTriggers não pode retornar nil")
+	}
+	if len(triggers) == 0 {
+		t.Fatalf("Esperava encontrar triggers na frase de teste")
+	}
+	seen := make(map[string]bool)
+	for _, tr := range triggers {
+		if seen[tr] {
+			t.Errorf("Trigger duplicado encontrado: %s", tr)
+		}
+		seen[tr] = true
+	}
+}
+

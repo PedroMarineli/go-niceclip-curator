@@ -10,9 +10,10 @@ RUN go test ./... -v
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/go-niceclip-curator ./cmd/curator
 
 FROM alpine:3.19
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ffmpeg ca-certificates tzdata
 WORKDIR /app
 COPY --from=builder /out/go-niceclip-curator /app/go-niceclip-curator
 
 EXPOSE 8002
 ENTRYPOINT ["/app/go-niceclip-curator"]
+
